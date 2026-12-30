@@ -1,0 +1,364 @@
+name: Build LineageOS 24 diting Kernel (BakaSU + SUSFS)
+
+on:
+  schedule:
+    # Daily 02:17 UTC = 10:17 Asia/Shanghai
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      lineage_build_date:
+        description: 'LineageOS 24 build date (latest or YYYYMMDD)'
+        required: true
+        default: 'latest'
+        type: string
+      component_mode:
+        description: 'BakaSU & SUSFS commit source'
+        required: true
+        default: 'wildkernels-verified'
+        type: choice
+        options:
+          - wildkernels-verified
+          - latest-tip
+      lto_mode:
+        description: 'Clang LTO mode'
+        required: true
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+      enable_networking:
+        description: 'Enable optional networking fragment (WireGuard/BBR/IPSet/CIFS)'
+        required: true
+        default: false
+        type: boolean
+      force_build:
+        description: 'Rebuild even if a release for this source tag already exists'
+        required: true
+        default: false
+        type: boolean
+      publish_release:
+        description: 'Publish GitHub Release after ABI verification passes'
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-diting-los24
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-and-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      release_exists: ${{ steps.resolve.outputs.release_exists }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      lineage_date: ${{ steps.resolve.outputs.lineage_date }}
+      date_compact: ${{ steps.resolve.outputs.date_compact }}
+      boot_url: ${{ steps.resolve.outputs.boot_url }}
+      boot_sha256: ${{ steps.resolve.outputs.boot_sha256 }}
+      vendor_boot_url: ${{ steps.resolve.outputs.vendor_boot_url }}
+      vendor_boot_sha256: ${{ steps.resolve.outputs.vendor_boot_sha256 }}
+      manifest_url: ${{ steps.resolve.outputs.manifest_url }}
+      manifest_sha256: ${{ steps.resolve.outputs.manifest_sha256 }}
+      kernel_rev: ${{ steps.resolve.outputs.kernel_rev }}
+      clang_repo_rev: ${{ steps.resolve.outputs.clang_repo_rev }}
+      mkbootimg_rev: ${{ steps.resolve.outputs.mkbootimg_rev }}
+      clang_dir: ${{ steps.resolve.outputs.clang_dir }}
+      clang_tarball_url: ${{ steps.resolve.outputs.clang_tarball_url }}
+      component_mode: ${{ steps.resolve.outputs.component_mode }}
+      bakasu_commit: ${{ steps.resolve.outputs.bakasu_commit }}
+      susfs_commit: ${{ steps.resolve.outputs.susfs_commit }}
+      enable_networking: ${{ steps.resolve.outputs.enable_networking }}
+      lto_mode: ${{ steps.resolve.outputs.lto_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve LineageOS 24 & upstream pins
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_DATE: ${{ inputs.lineage_build_date }}
+          IN_MODE: ${{ inputs.component_mode }}
+          IN_LTO: ${{ inputs.lto_mode }}
+          IN_NET: ${{ inputs.enable_networking }}
+          IN_FORCE: ${{ inputs.force_build }}
+          REPO_SLUG: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            LINEAGE_DATE="latest"
+            COMPONENT_MODE="wildkernels-verified"
+            LTO_MODE="thin"
+            ENABLE_NET="false"
+            FORCE="false"
+          else
+            LINEAGE_DATE="${IN_DATE:-latest}"
+            COMPONENT_MODE="${IN_MODE:-wildkernels-verified}"
+            LTO_MODE="${IN_LTO:-thin}"
+            if [ "${IN_NET:-false}" = "true" ]; then ENABLE_NET="true"; else ENABLE_NET="false"; fi
+            if [ "${IN_FORCE:-false}" = "true" ]; then FORCE="true"; else FORCE="false"; fi
+          fi
+          echo "lto_mode=$LTO_MODE" >> "$GITHUB_OUTPUT"
+          python3 scripts/resolve_sources.py \
+            --lineage-date "$LINEAGE_DATE" \
+            --component-mode "$COMPONENT_MODE" \
+            --repo "$REPO_SLUG" \
+            --force "$FORCE" \
+            --enable-networking "$ENABLE_NET" \
+            --github-output "$GITHUB_OUTPUT"
+
+  build-and-verify:
+    needs: resolve-and-check
+    if: needs.resolve-and-check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Configure swap for Full LTO only
+        if: needs.resolve-and-check.outputs.lto_mode == 'full'
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio device-tree-compiler flex \
+            libelf-dev libssl-dev lz4 patch python3 unzip zip
+
+      - name: Download stock images and Android Clang toolchain
+        env:
+          BOOT_URL: ${{ needs.resolve-and-check.outputs.boot_url }}
+          BOOT_SHA256: ${{ needs.resolve-and-check.outputs.boot_sha256 }}
+          VENDOR_BOOT_URL: ${{ needs.resolve-and-check.outputs.vendor_boot_url }}
+          VENDOR_BOOT_SHA256: ${{ needs.resolve-and-check.outputs.vendor_boot_sha256 }}
+          CLANG_DIR: ${{ needs.resolve-and-check.outputs.clang_dir }}
+          CLANG_TARBALL_URL: ${{ needs.resolve-and-check.outputs.clang_tarball_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/stock work/toolchain/"$CLANG_DIR"
+          curl -fsSL --retry 5 --retry-delay 5 -o work/stock/boot.img "$BOOT_URL"
+          curl -fsSL --retry 5 --retry-delay 5 -o work/stock/vendor_boot.img "$VENDOR_BOOT_URL"
+          echo "$BOOT_SHA256  work/stock/boot.img" | sha256sum -c -
+          echo "$VENDOR_BOOT_SHA256  work/stock/vendor_boot.img" | sha256sum -c -
+
+          curl -fsSL --retry 5 --retry-delay 5 -o work/toolchain/"$CLANG_DIR".tar.gz "$CLANG_TARBALL_URL"
+          tar -xzf work/toolchain/"$CLANG_DIR".tar.gz -C work/toolchain/"$CLANG_DIR"
+          rm -f work/toolchain/"$CLANG_DIR".tar.gz
+          work/toolchain/"$CLANG_DIR"/bin/clang --version
+
+      - name: Fetch exact upstream repositories
+        env:
+          KERNEL_REV: ${{ needs.resolve-and-check.outputs.kernel_rev }}
+          BAKASU_COMMIT: ${{ needs.resolve-and-check.outputs.bakasu_commit }}
+          SUSFS_COMMIT: ${{ needs.resolve-and-check.outputs.susfs_commit }}
+          MKBOOTIMG_REV: ${{ needs.resolve-and-check.outputs.mkbootimg_rev }}
+          CLANG_DIR: ${{ needs.resolve-and-check.outputs.clang_dir }}
+          COMPONENT_MODE: ${{ needs.resolve-and-check.outputs.component_mode }}
+          LTO_MODE: ${{ needs.resolve-and-check.outputs.lto_mode }}
+          ENABLE_NET: ${{ needs.resolve-and-check.outputs.enable_networking }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+
+          # LineageOS kernel at exact manifest revision
+          git init work/kernel
+          git -C work/kernel remote add origin https://github.com/LineageOS/android_kernel_xiaomi_sm8450.git
+          git -C work/kernel fetch --depth 1 origin "$KERNEL_REV"
+          git -C work/kernel checkout --detach FETCH_HEAD
+
+          # Full clone for BakaSU so Kbuild computes exact version from git history
+          git clone https://github.com/Baka-SU/BakaSU.git work/BakaSU
+          git -C work/BakaSU checkout --detach "$BAKASU_COMMIT"
+
+          # SUSFS at pinned commit
+          git init work/susfs4ksu
+          git -C work/susfs4ksu remote add origin https://gitlab.com/simonpunk/susfs4ksu.git
+          git -C work/susfs4ksu fetch --depth 1 origin "$SUSFS_COMMIT" || git -C work/susfs4ksu fetch origin
+          git -C work/susfs4ksu checkout --detach "$SUSFS_COMMIT"
+
+          # WildKernels helpers, patches, AnyKernel3, Baseband Guard
+          git clone --depth 1 https://github.com/WildKernels/GKI_KernelSU_SUSFS.git work/wildkernels
+          git clone --depth 1 https://github.com/WildKernels/kernel_patches.git work/kernel_patches
+          git clone --depth 1 --branch gki-2.0 https://github.com/WildKernels/AnyKernel3.git work/AnyKernel3
+          git clone --depth 1 https://github.com/vc-teahouse/Baseband-guard.git work/Baseband-guard
+
+          # mkbootimg at exact manifest revision
+          git init work/mkbootimg
+          git -C work/mkbootimg remote add origin https://android.googlesource.com/platform/system/tools/mkbootimg
+          git -C work/mkbootimg fetch --depth 1 origin "$MKBOOTIMG_REV" || git -C work/mkbootimg fetch origin
+          git -C work/mkbootimg checkout --detach FETCH_HEAD
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          def rev(path: str) -> str:
+              return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+
+          meta = {
+              "clang_dir": os.environ["CLANG_DIR"],
+              "component_mode": os.environ["COMPONENT_MODE"],
+              "lto_mode": os.environ["LTO_MODE"],
+              "enable_networking": os.environ["ENABLE_NET"],
+              "kernel_rev": rev("work/kernel"),
+              "bakasu_commit": rev("work/BakaSU"),
+              "susfs_commit": rev("work/susfs4ksu"),
+              "bbg_commit": rev("work/Baseband-guard"),
+              "wildkernels_commit": rev("work/wildkernels"),
+              "kernel_patches_commit": rev("work/kernel_patches"),
+              "anykernel3_commit": rev("work/AnyKernel3"),
+              "mkbootimg_commit": rev("work/mkbootimg"),
+          }
+          Path("work/meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(meta, indent=2))
+          PY
+
+      - name: Apply kernel patches
+        run: bash scripts/apply_patches.sh work
+
+      - name: Configure kernel
+        env:
+          CLANG_DIR: ${{ needs.resolve-and-check.outputs.clang_dir }}
+          LTO_MODE: ${{ needs.resolve-and-check.outputs.lto_mode }}
+          ENABLE_NET: ${{ needs.resolve-and-check.outputs.enable_networking }}
+        run: |
+          set -euo pipefail
+          PATH="$PWD/work/toolchain/$CLANG_DIR/bin:$PATH" \
+            bash scripts/configure_kernel.sh work/kernel out work/stock/boot.img "$PWD" "$LTO_MODE" "$ENABLE_NET"
+
+      - name: Build kernel Image
+        env:
+          CLANG_DIR: ${{ needs.resolve-and-check.outputs.clang_dir }}
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/work/toolchain/$CLANG_DIR/bin:$PATH"
+          make -C work/kernel O="$PWD/out" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            TARGET_PRODUCT=diting LOCALVERSION= \
+            -j"$(nproc)" Image
+
+      - name: Verify vendor_boot ABI and embedded IKCONFIG
+        env:
+          DATE_COMPACT: ${{ needs.resolve-and-check.outputs.date_compact }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_abi.py \
+            --vendor-boot work/stock/vendor_boot.img \
+            --symvers out/vmlinux.symvers \
+            --image out/arch/arm64/boot/Image \
+            --config out/.config \
+            --report release/abi-check-report.txt \
+            --build-date "$DATE_COMPACT"
+
+      - name: Package release assets
+        env:
+          DATE_COMPACT: ${{ needs.resolve-and-check.outputs.date_compact }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package_release.py \
+            --out-dir out \
+            --stock-boot work/stock/boot.img \
+            --anykernel-dir work/AnyKernel3 \
+            --mkbootimg-dir work/mkbootimg \
+            --abi-report release/abi-check-report.txt \
+            --release-dir release \
+            --lineage-date "$DATE_COMPACT" \
+            --meta-json work/meta.json
+
+      - name: Upload ABI report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi-report-failed
+          path: release/abi-check-report.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: diting-kernel-release
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    needs: [resolve-and-check, build-and-verify]
+    if: success() && (github.event_name == 'schedule' || inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: diting-kernel-release
+          path: release
+
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.repository }}
+          BASE_TAG: ${{ needs.resolve-and-check.outputs.release_tag }}
+          RELEASE_EXISTS: ${{ needs.resolve-and-check.outputs.release_exists }}
+          RUN_NUMBER: ${{ github.run_number }}
+          DATE_COMPACT: ${{ needs.resolve-and-check.outputs.date_compact }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -c SHA256SUMS.txt)
+
+          FINAL_TAG="$BASE_TAG"
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            FINAL_TAG="${BASE_TAG}-r${RUN_NUMBER}"
+          fi
+
+          shopt -s nullglob
+          BOOT_FILES=(release/*-boot.img)
+          AK3_FILES=(release/*-AnyKernel3.zip)
+          if [ "${#BOOT_FILES[@]}" -ne 1 ] || [ "${#AK3_FILES[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one boot.img and one AnyKernel3.zip in release/" >&2
+            ls -la release/ >&2
+            exit 1
+          fi
+
+          gh release create "$FINAL_TAG" \
+            --repo "$REPO_SLUG" \
+            --title "LineageOS 24 diting ${DATE_COMPACT} (${FINAL_TAG})" \
+            --notes-file release/release-notes.md \
+            "${BOOT_FILES[0]}" \
+            "${AK3_FILES[0]}" \
+            release/abi-check-report.txt \
+            release/build-info.txt \
+            release/SHA256SUMS.txt
