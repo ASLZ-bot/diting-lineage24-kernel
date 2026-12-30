@@ -117,14 +117,23 @@ require_cfg() {
   fi
 }
 
+require_disabled() {
+  local sym="$1"
+  if grep -qE "^${sym}=[ym]$" "$FINAL_CFG"; then
+    echo "ERROR: expected config to be disabled: $sym" >&2
+    exit 1
+  fi
+}
+
 require_cfg "CONFIG_KSU=y"
+require_disabled "CONFIG_KSU_MULTI_MANAGER_SUPPORT"
 require_cfg "CONFIG_KSU_SUSFS=y"
 require_cfg "CONFIG_KSU_SUSFS_SUS_PATH=y"
 require_cfg "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
 require_cfg "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
 require_cfg "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
 require_cfg "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
-require_cfg "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n"
+require_disabled "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"
 require_cfg "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
 require_cfg "CONFIG_KSU_SUSFS_SUS_MAP=y"
 require_cfg "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
@@ -137,11 +146,7 @@ require_cfg "CONFIG_KALLSYMS_ALL=y"
 require_cfg "CONFIG_MODVERSIONS=y"
 require_cfg "CONFIG_CFI_CLANG=y"
 require_cfg "CONFIG_CFI_CLANG_SHADOW=y"
-
-if grep -qxF "CONFIG_DEBUG_FS=y" "$FINAL_CFG"; then
-  echo "ERROR: CONFIG_DEBUG_FS must remain disabled" >&2
-  exit 1
-fi
+require_disabled "CONFIG_DEBUG_FS"
 
 if ! grep -q '^CONFIG_LSM=".*selinux,baseband_guard.*"' "$FINAL_CFG"; then
   echo "ERROR: CONFIG_LSM missing selinux,baseband_guard" >&2

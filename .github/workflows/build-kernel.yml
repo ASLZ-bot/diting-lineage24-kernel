@@ -335,6 +335,7 @@ jobs:
           RELEASE_EXISTS: ${{ needs.resolve-and-check.outputs.release_exists }}
           RUN_NUMBER: ${{ github.run_number }}
           DATE_COMPACT: ${{ needs.resolve-and-check.outputs.date_compact }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           (cd release && sha256sum -c SHA256SUMS.txt)
@@ -355,6 +356,7 @@ jobs:
 
           gh release create "$FINAL_TAG" \
             --repo "$REPO_SLUG" \
+            --target "$TARGET_SHA" \
             --title "LineageOS 24 diting ${DATE_COMPACT} (${FINAL_TAG})" \
             --notes-file release/release-notes.md \
             "${BOOT_FILES[0]}" \
